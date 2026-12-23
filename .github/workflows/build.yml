@@ -116,16 +116,31 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Tiap artefak mendarat di all/<nama-artefak>/. Jangan diratakan dengan
+      # `cp` ke satu folder: 4 artefak Android semuanya bernama
+      # libonering_rs.so dan dua job Linux sama-sama punya SHA256SUMS —
+      # salinan terakhir akan menimpa sisanya.
       - uses: actions/download-artifact@v4
         with:
           path: all
-      - name: Ratakan
+      - name: Kumpulkan
         run: |
           mkdir -p rel
-          find all -type f -exec cp -t rel {} +
-          ( cd rel && sha256sum * > SHA256SUMS )
-          ls -l rel
+          # Linux: onering-server-linux-{amd64,arm64} + sb-check-*
+          cp all/linux-amd64/onering-server-linux-amd64 all/linux-arm64/onering-server-linux-arm64 rel/
+          cp all/linux-amd64/sb-check-linux-amd64 all/linux-arm64/sb-check-linux-arm64 rel/
+          # Windows
+          cp all/windows-x64/*.exe rel/
+          # Android: .so wajib membawa nama ABI, kalau tidak saling timpa.
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            cp "all/android-$abi/libonering_rs.so" "rel/libonering_rs-$abi.so"
+          done
+          cd rel
+          sha256sum * > SHA256SUMS
+          echo "--- isi Release ---"
+          ls -l
       - uses: softprops/action-gh-release@v2
         with:
           files: rel/*
+          fail_on_unmatched_files: true
           generate_release_notes: true

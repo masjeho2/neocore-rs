@@ -34,7 +34,7 @@ pub async fn run_lane(
     client_addr: Arc<tokio::sync::Mutex<Option<SocketAddr>>>,
     dest: TargetAddr,
     port: u16,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<super::udp::Dgram>,
 ) -> Result<(), String> {
     let (real, bug) = crate::tls_dial::resolve(&sni);
     let conn = crate::conns::ConnHandleRef::new(crate::conns::open(
@@ -195,10 +195,10 @@ pub async fn run_lane(
     loop {
         tokio::select! {
             maybe = rx.recv() => {
-                let Some(payload) = maybe else { break };
+                let Some((d_dest, d_port, payload)) = maybe else { break };
                 conn_up.add_up(payload.len() as u64);
                 let out = match (&proto, &mut up_cipher) {
-                    (Proto::TrojanGrpc, _) => crate::udp::trojan_frame_pub(&dest, port, &payload),
+                    (Proto::TrojanGrpc, _) => crate::udp::trojan_frame_pub(&d_dest, d_port, &payload),
                     (Proto::VlessGrpc, _) => crate::udp::vless_frame_pub(&payload),
                     (Proto::VmessGrpc, Some(c)) => c.seal_chunk(&payload),
                     _ => return Err("proto grpc tak dikenal".into()),

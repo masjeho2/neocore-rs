@@ -5,7 +5,8 @@
 //! TCP (mode lab `notls:`) atau TLS. Trojans/VLESS/VMess semuanya memakai tipe
 //! ini sehingga pump TCP maupun UDP bisa generik.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::SinkExt;
 use tokio::net::TcpStream;
@@ -16,6 +17,15 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::trojan::TargetAddr;
+
+/// Timeout handshake TLS + WS. Tanpa batas, jalur lossy bisa menggantung
+/// puluhan detik (retransmisi kernel) sementara aplikasi menunggu.
+pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Serialisasi penulisan ekstensi 0xFF00 di ClientHello: `set_pending` dan
+/// encode ClientHello (terjadi sinkron di dalam `TlsConnector::connect`)
+/// dijaga satu lock supaya handshake paralel tidak saling menimpa bug host.
+pub(crate) static ONERING_ENCODE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn resolve(sni: &str) -> (String, String) {
     // Mode lab tanpa TLS: "notls:<host>" -> (host, notls)
@@ -30,9 +40,24 @@ pub fn resolve(sni: &str) -> (String, String) {
     crate::onering::parse_onering(sni).unwrap_or_else(|| (sni.to_string(), sni.to_string()))
 }
 
+/// Cache ClientConfig per (allow_insecure, ALPN). PENTING: store session
+/// ticket TLS ada di dalam ClientConfig — dulu config dibuat baru per
+/// handshake sehingga resumption tidak pernah terjadi dan setiap koneksi
+/// mengirim ulang sertifikat server (beberapa KB, rentan hilang di jalur
+/// lossy). Dengan config bersama, handshake berikutnya memakai PSK TLS 1.3.
+static TLS_CONFIGS: Mutex<Vec<((bool, Vec<Vec<u8>>), Arc<ClientConfig>)>> =
+    Mutex::new(Vec::new());
+
 /// ClientConfig TLS: verifier NoVerify (allowInsecure) atau webpki standar.
 /// alpn: b"http/1.1" (WS) atau b"h2" (gRPC).
 pub(crate) fn tls_config(allow_insecure: bool, alpn: &[&[u8]]) -> Result<ClientConfig, String> {
+    let alpn_key: Vec<Vec<u8>> = alpn.iter().map(|a| a.to_vec()).collect();
+    let key = (allow_insecure, alpn_key.clone());
+    if let Ok(g) = TLS_CONFIGS.lock() {
+        if let Some((_, cfg)) = g.iter().find(|(k, _)| k == &key) {
+            return Ok((**cfg).clone());
+        }
+    }
     let mut cfg = if allow_insecure {
         ClientConfig::builder()
             .dangerous()
@@ -45,8 +70,16 @@ pub(crate) fn tls_config(allow_insecure: bool, alpn: &[&[u8]]) -> Result<ClientC
             .with_root_certificates(roots)
             .with_no_client_auth()
     };
-    cfg.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
-    Ok(cfg)
+    cfg.alpn_protocols = alpn_key.clone();
+    // Resumption sengaja DIMATIKAN: pada bug-host/proxy ini, ClientHello
+    // dengan PSK tiket lama ditolak server dengan fatal alert DecryptError
+    // (tiket lintas edge tidak selalu cocok). Handshake penuh lebih stabil.
+    cfg.resumption = tokio_rustls::rustls::client::Resumption::disabled();
+    let arc = Arc::new(cfg);
+    if let Ok(mut g) = TLS_CONFIGS.lock() {
+        g.push((key, arc.clone()));
+    }
+    Ok((*arc).clone())
 }
 
 fn push_hex(v: &mut Vec<u8>, b: u8) {
@@ -143,11 +176,17 @@ pub async fn open_ws(
         let tls_connector = TlsConnector::from(Arc::new(cfg));
         let sni = rustls::pki_types::ServerName::try_from(real_host.to_string())
             .map_err(|e| format!("sni '{real_host}': {e}"))?;
-        // onering: pasang bug host untuk extension 0xFF00 di ClientHello (vendored rustls)
-        rustls::client::onering::set_pending(bug_host.to_string());
-        let tls = tls_connector
-            .connect(sni, tcp)
+        // onering: pasang bug host untuk extension 0xFF00 di ClientHello
+        // (vendored rustls). Encode ClientHello terjadi sinkron di dalam
+        // `connect()`, jadi set_pending + connect dijaga lock yang sama.
+        let tls = {
+            let _guard = ONERING_ENCODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            rustls::client::onering::set_pending(bug_host.to_string());
+            tls_connector.connect(sni, tcp)
+        };
+        let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls)
             .await
+            .map_err(|_| format!("tls handshake timeout {}s", TLS_HANDSHAKE_TIMEOUT.as_secs()))?
             .map_err(|e| format!("tls: {e}"))?;
         Conn::Tls(tls)
     };
@@ -162,9 +201,13 @@ pub async fn open_ws(
     req.headers_mut()
         .insert("Host", HeaderValue::from_str(host_val).map_err(|e| format!("host hdr: {e}"))?);
 
-    let (ws, resp) = tokio_tungstenite::client_async_with_config(req, stream, None)
-        .await
-        .map_err(|e| format!("ws upgrade: {e}"))?;
+    let (ws, resp) = tokio::time::timeout(
+        TLS_HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::client_async_with_config(req, stream, None),
+    )
+    .await
+    .map_err(|_| format!("ws upgrade timeout {}s", TLS_HANDSHAKE_TIMEOUT.as_secs()))?
+    .map_err(|e| format!("ws upgrade: {e}"))?;
     if resp.status().as_u16() != 101 {
         return Err(format!("ws: {}", resp.status()));
     }

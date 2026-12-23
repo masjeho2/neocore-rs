@@ -22,6 +22,7 @@ pub mod udp;
 pub mod udp_grpc;
 pub mod log;
 pub mod conns;
+pub mod dns;
 
 // Core server (bin onering-server). Tidak dipakai build Android.
 #[cfg(not(target_os = "android"))]

@@ -75,7 +75,23 @@ fn key_of(dest: &TargetAddr, port: u16) -> LaneKey {
     (host, port)
 }
 
-type Lanes = Arc<tokio::sync::Mutex<HashMap<LaneKey, mpsc::Sender<Vec<u8>>>>>;
+type Lanes = Arc<tokio::sync::Mutex<HashMap<LaneKey, mpsc::Sender<Dgram>>>>;
+
+/// Datagram keluar: (tujuan, port, payload).
+pub(crate) type Dgram = (TargetAddr, u16, Vec<u8>);
+
+/// Apakah protokol ini membawa alamat tujuan PER datagram sehingga satu lane
+/// bisa melayani semua tujuan (hemat handshake TLS+WS)?
+/// - Trojan: frame tiap datagram berisi ATYP+ADDR+PORT (dan server mendukung
+///   hingga MAX_UDP_ROUTES tujuan per lane).
+/// - Trojan gRPC: framing sama di atas stream gRPC.
+/// - VLESS XUDP: datagram LEN2 | ATYP ADDR PORT LEN2 | DATA.
+/// VMess dan VLESS klasik mengikat tujuan di header handshake -> tetap satu
+/// lane per tujuan.
+fn supports_shared_lane(cfg: &UdpCfg) -> bool {
+    matches!(cfg.proto, Proto::Trojan | Proto::TrojanGrpc)
+        || (cfg.proto == Proto::Vless && cfg.vless_xudp)
+}
 
 /// Tangani satu asosiasi UDP. `ctrl` = koneksi TCP socks5 setelah request.
 pub async fn handle_associate(
@@ -135,24 +151,32 @@ pub async fn handle_associate(
                     corelog!("[udp] datagram rusak ({n} byte) — dibuang");
                     continue;
                 };
-                let key = key_of(&dest, port);
+                let shared = supports_shared_lane(&cfg);
+                let key = if shared {
+                    ("*".to_string(), 0u16)
+                } else {
+                    key_of(&dest, port)
+                };
                 let tx = {
                     let mut m = lanes.lock().await;
                     let max_lanes = if cfg.game_mode { MAX_LANES + 32 } else { MAX_LANES };
                     match m.get(&key) {
                         Some(tx) => tx.clone(),
+                        // Lane bersama selalu dihitung satu slot; kalau penuh,
+                        // buang paket seperti sebelumnya.
                         None if m.len() >= max_lanes => {
                             corelog!("[udp] lane penuh ({max_lanes}) — paket dibuang");
                             continue;
                         }
                         None => {
-                            let (tx, rx) = mpsc::channel::<Vec<u8>>(cfg.lane_queue.max(16));
+                            let (tx, rx) = mpsc::channel::<Dgram>(cfg.lane_queue.max(16));
                             m.insert(key.clone(), tx.clone());
                             let cfg = cfg.clone();
                             let relay = relay.clone();
                             let client_addr = client_addr.clone();
                             let lanes2 = lanes.clone();
                             let key2 = key.clone();
+                            let dest0 = dest.clone();
                             tokio::spawn(async move {
                                 let r = if matches!(
                                     cfg.proto,
@@ -161,11 +185,11 @@ pub async fn handle_associate(
                                     crate::udp_grpc::run_lane(
                                         cfg.proto, cfg.secret.clone(), cfg.sni.clone(),
                                         cfg.tls_port, cfg.ws_path.clone(), cfg.ws_host.clone(),
-                                        cfg.allow_insecure, cfg.proxy.clone(), relay, client_addr, dest, port, rx,
+                                        cfg.allow_insecure, cfg.proxy.clone(), relay, client_addr, dest0, port, rx,
                                     )
                                     .await
                                 } else {
-                                    run_lane(cfg, dest, port, rx, relay, client_addr).await
+                                    run_lane(cfg, dest0, port, rx, relay, client_addr).await
                                 };
                                 if let Err(e) = r {
                                     corelog!("[udp] lane {}:{} tutup: {e}", key2.0, key2.1);
@@ -176,7 +200,7 @@ pub async fn handle_associate(
                         }
                     }
                 };
-                if tx.try_send(payload).is_err() {
+                if tx.try_send((dest, port, payload)).is_err() {
                     corelog!("[udp] antrean lane penuh — paket dibuang");
                 }
             }
@@ -231,7 +255,7 @@ async fn run_lane(
     cfg: UdpCfg,
     dest: TargetAddr,
     port: u16,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<Dgram>,
     relay: Arc<UdpSocket>,
     client_addr: Arc<tokio::sync::Mutex<Option<SocketAddr>>>,
 ) -> Result<(), String> {
@@ -243,6 +267,8 @@ async fn run_lane(
     ));
     let mut ws: WsStream = match cfg.proto {
         Proto::Trojan => {
+            // Header handshake memakai tujuan pertama; server trojan lalu
+            // melayani tujuan per datagram (sampai MAX_UDP_ROUTES).
             tls_dial::connect_trojan_ws(
                 &real, &bug, cfg.tls_port, &cfg.ws_path, cfg.ws_host.as_deref(),
                 &cfg.secret, &dest, port, cfg.allow_insecure, CMD_UDP, &cfg.proxy,
@@ -279,10 +305,10 @@ async fn run_lane(
     loop {
         tokio::select! {
             maybe = rx.recv() => {
-                let Some(payload) = maybe else { return Ok(()) };
+                let Some((d_dest, d_port, payload)) = maybe else { return Ok(()) };
                 conn.add_up(payload.len() as u64);
                 let frame = match cfg.proto {
-                    Proto::Trojan => trojan_frame(&dest, port, &payload),
+                    Proto::Trojan => trojan_frame(&d_dest, d_port, &payload),
                     Proto::Vless => vless_frame(&payload),
                     _ => return Ok(()),
                 };
@@ -452,7 +478,7 @@ async fn run_vmess_lane(
     up: &mut crate::vmess::DataCipher,
     resp: crate::vmess::RespKeys,
     port: u16,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<Dgram>,
     relay: Arc<UdpSocket>,
     client_addr: Arc<tokio::sync::Mutex<Option<SocketAddr>>>,
     dest: TargetAddr,
@@ -470,7 +496,7 @@ async fn run_vmess_lane(
     loop {
         tokio::select! {
             maybe = rx.recv() => {
-                let Some(payload) = maybe else { return Ok(()) };
+                let Some((_d, _p, payload)) = maybe else { return Ok(()) };
                 conn.add_up(payload.len() as u64);
                 let frame = up.seal_chunk(&payload);
                 if ws.send(Message::Binary(frame)).await.is_err() {
@@ -650,13 +676,16 @@ async fn run_vless_xudp_lane(
     cfg: &UdpCfg,
     dest: TargetAddr,
     port: u16,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<Dgram>,
     relay: Arc<UdpSocket>,
     client_addr: Arc<tokio::sync::Mutex<Option<SocketAddr>>>,
 ) -> Result<(), String> {
     use crate::vless::CMD_TCP;
     use futures_util::{SinkExt, StreamExt};
-    corelog!("[xudp] lane {}:{}", key_of(&dest, port).0, port);
+    // Lane XUDP bersifat SHARED: tujuan di semua datagram dibawa di frame.
+    // Hanya dipakai `dest/port` di header handshake (server butuh satu target
+    // awal untuk memilih lane UDP).
+    corelog!("[xudp] lane shared {}:{}", key_of(&dest, port).0, port);
     let ws = tls_dial::connect_vless_ws(
         real, bug, cfg.tls_port, &cfg.ws_path, cfg.ws_host.as_deref(),
         &cfg.secret, &dest, port, cfg.allow_insecure, CMD_TCP, &cfg.proxy,
@@ -702,11 +731,11 @@ async fn run_vless_xudp_lane(
                 }
                 loop {
                     match decode_xudp(&pend) {
-                        Some((src, data, consumed)) => {
+                        Some((src, _sport, data, consumed)) => {
                             pend.drain(..consumed);
                             conn_down.add_down(data.len() as u64);
                             if let Some(ca) = *addr2.lock().await {
-                                let _ = relay2.send_to(&build_socks_udp(&src, 0, &data), ca).await;
+                                let _ = relay2.send_to(&build_socks_udp(&src, _sport, &data), ca).await;
                             }
                         }
                         None => break,
@@ -716,10 +745,7 @@ async fn run_vless_xudp_lane(
         }
     });
 
-    // Deadline idle yang DIPERBARUI setiap datagram. Dulu deadline ditetapkan
-    // sekali di awal lane, sehingga sesi game yang aktif tetap diputus tiap
-    // 120 detik dan paket berikutnya membuka tunnel baru (TLS handshake) —
-    // terasa sebagai ping melonjak periodik.
+    // Deadline idle yang DIPERBARUI setiap datagram.
     let idle = if cfg.game_mode { IDLE_TIMEOUT_GAME } else { IDLE_TIMEOUT };
     let mut deadline = tokio::time::Instant::now() + idle;
     loop {
@@ -728,21 +754,28 @@ async fn run_vless_xudp_lane(
             _ = tokio::time::sleep_until(deadline) => { corelog!("[xudp] idle"); break },
         };
         deadline = tokio::time::Instant::now() + idle;
-        conn_up.add_up(dgram.len() as u64);
+        let (d_dest, d_port, payload) = dgram;
+        conn_up.add_up(payload.len() as u64);
         // Tanpa log per datagram: game mengirim puluhan paket/detik dan
         // `corelog!` (format! + tulis stderr/android.log) per paket menambah
         // puluhan mikrodetik sampai milidetik — terasa sebagai ping tidak stabil.
-        let mut frame = Vec::with_capacity(2 + 20 + 2 + dgram.len());
-        let mut inner = Vec::with_capacity(20 + dgram.len());
-        inner.push(match dest { TargetAddr::IPv4(_) => 0x01, _ => 0x02 });
-        match &dest {
+        let mut frame = Vec::with_capacity(2 + 20 + 2 + payload.len());
+        let mut inner = Vec::with_capacity(20 + payload.len());
+        inner.push(match &d_dest { TargetAddr::IPv4(_) => 0x01, TargetAddr::IPv6(_) => 0x04, _ => 0x02 });
+        match &d_dest {
             TargetAddr::IPv4(o) => inner.extend_from_slice(o),
-            TargetAddr::IPv6(o) => { inner.push(0x04); inner.extend_from_slice(o); }
-            TargetAddr::Domain(d) => { inner.push(d.len() as u8); inner.extend_from_slice(d.as_bytes()); }
+            TargetAddr::IPv6(o) => inner.extend_from_slice(o),
+            TargetAddr::Domain(d) => {
+                if d.len() > 255 {
+                    continue;
+                }
+                inner.push(d.len() as u8);
+                inner.extend_from_slice(d.as_bytes());
+            }
         }
-        inner.extend_from_slice(&port.to_be_bytes());
-        inner.extend_from_slice(&(dgram.len() as u16).to_be_bytes());
-        inner.extend_from_slice(&dgram);
+        inner.extend_from_slice(&d_port.to_be_bytes());
+        inner.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        inner.extend_from_slice(&payload);
         frame.extend_from_slice(&(inner.len() as u16).to_be_bytes());
         frame.extend_from_slice(&inner);
         if sink.send(tokio_tungstenite::tungstenite::Message::Binary(frame)).await.is_err() {
@@ -754,8 +787,8 @@ async fn run_vless_xudp_lane(
 }
 
 /// Decode satu datagram VLESS XUDP: LEN2 | ATYP ADDR PORT LEN2 | DATA.
-/// Kembalikan (src, payload, consumed).
-fn decode_xudp(buf: &[u8]) -> Option<(TargetAddr, Vec<u8>, usize)> {
+/// Kembalikan (src, port sumber, payload, consumed).
+fn decode_xudp(buf: &[u8]) -> Option<(TargetAddr, u16, Vec<u8>, usize)> {
     if buf.len() < 2 {
         return None;
     }
@@ -789,9 +822,10 @@ fn decode_xudp(buf: &[u8]) -> Option<(TargetAddr, Vec<u8>, usize)> {
         _ => return None,
     };
     if b.len() < p + 4 { return None; }
-    p += 2; // port sumber (tidak dipakai untuk balasan)
+    let sport = u16::from_be_bytes([b[p], b[p + 1]]);
+    p += 2; // port sumber — dipakai agar relay mengembalikan port asli
     let len = u16::from_be_bytes([b[p], b[p + 1]]) as usize;
     p += 2;
     if b.len() < p + len { return None; }
-    Some((src, b[p..p + len].to_vec(), 2 + outer))
+    Some((src, sport, b[p..p + len].to_vec(), 2 + outer))
 }

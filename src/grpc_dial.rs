@@ -145,8 +145,22 @@ pub async fn connect_grpc(
         let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg));
         let sni = rustls::pki_types::ServerName::try_from(real_host.to_string())
             .map_err(|e| format!("sni '{real_host}': {e}"))?;
-        rustls::client::onering::set_pending(bug_host.to_string());
-        let tls = connector.connect(sni, tcp).await.map_err(|e| format!("tls: {e}"))?;
+        let tls = {
+            let _guard = crate::tls_dial::ONERING_ENCODE_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rustls::client::onering::set_pending(bug_host.to_string());
+            connector.connect(sni, tcp)
+        };
+        let tls = tokio::time::timeout(crate::tls_dial::TLS_HANDSHAKE_TIMEOUT, tls)
+            .await
+            .map_err(|_| {
+                format!(
+                    "tls handshake timeout {}s",
+                    crate::tls_dial::TLS_HANDSHAKE_TIMEOUT.as_secs()
+                )
+            })?
+            .map_err(|e| format!("tls: {e}"))?;
         Box::new(tls)
     };
 
@@ -157,10 +171,13 @@ pub async fn connect_grpc(
         .initial_window_size(8 * 1024 * 1024)
         .initial_connection_window_size(16 * 1024 * 1024)
         .max_frame_size(1024 * 1024);
-    let (mut client, conn) = builder
-        .handshake(stream)
-        .await
-        .map_err(|e| format!("h2 handshake: {e}"))?;
+    let (mut client, conn) = tokio::time::timeout(
+        crate::tls_dial::TLS_HANDSHAKE_TIMEOUT,
+        builder.handshake(stream),
+    )
+    .await
+    .map_err(|_| "h2 handshake timeout".to_string())?
+    .map_err(|e| format!("h2 handshake: {e}"))?;
     tokio::spawn(async move {
         if let Err(e) = conn.await {
             if std::env::var("GRPC_DEBUG").is_ok() {

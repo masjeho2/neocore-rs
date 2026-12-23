@@ -46,12 +46,11 @@ impl Proxy {
         !self.addr.is_empty()
     }
 
-    /// Dial ke `target` (hostname/ip:port). Tanpa proxy -> TCP polos.
+    /// Dial ke `target` (hostname/ip:port). Tanpa proxy -> TCP polos dengan
+    /// cache DNS + multi-IP (lihat `crate::dns`).
     pub async fn dial(&self, target: &str) -> Result<TcpStream, String> {
         if !self.is_some() {
-            return TcpStream::connect(target)
-                .await
-                .map_err(|e| format!("dial {target}: {e}"));
+            return crate::dns::connect_tcp(target).await;
         }
         let modes = [Mode::HttpConnect, Mode::PlainDial];
         let mut last = String::new();
@@ -68,7 +67,7 @@ impl Proxy {
     }
 
     async fn dial_mode(&self, mode: Mode, target: &str) -> Result<TcpStream, String> {
-        let mut tcp = TcpStream::connect(&self.addr)
+        let mut tcp = crate::dns::connect_tcp(&self.addr)
             .await
             .map_err(|e| format!("dial proxy {}: {e}", self.addr))?;
         let _ = tcp.set_nodelay(true);

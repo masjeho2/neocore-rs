@@ -1,0 +1,126 @@
+{
+  "log": {
+    "disabled": false,
+    "level": "info",
+    "output": "/var/log/sing-box/access.log",
+    "timestamp": true
+  },
+  "inbounds": [
+    {
+      "type": "vmess",
+      "tag": "vmess-in",
+      "listen": "0.0.0.0",
+      "listen_port": 10001,
+      "transport": {
+        "type": "ws",
+        "path": "/id-6/vmess"
+      },
+      "users": [
+        {
+          "name": "vmess",
+          "uuid": "00000000-0000-0000-0000-000000000001"
+        }
+      ]
+    },
+    {
+      "type": "vless",
+      "tag": "vless-in",
+      "listen": "0.0.0.0",
+      "listen_port": 10002,
+      "transport": {
+        "type": "ws",
+        "path": "/id-6/vless-ws"
+      },
+      "users": [
+        {
+          "name": "vless",
+          "uuid": "00000000-0000-0000-0000-000000000002"
+        }
+      ]
+    },
+    {
+      "type": "trojan",
+      "tag": "trojan-in",
+      "listen": "0.0.0.0",
+      "listen_port": 10003,
+      "transport": {
+        "type": "ws",
+        "path": "/id-6/trojan-ws"
+      },
+      "users": [
+        {
+          "name": "trojan",
+          "password": "GANTI-DENGAN-PASSWORD"
+        }
+      ]
+    },
+    {
+      "type": "vmess",
+      "tag": "vmessgrpc-in",
+      "listen": "0.0.0.0",
+      "listen_port": 20001,
+      "transport": {
+        "type": "grpc",
+        "service_name": "id-6-vmess-grpc"
+      },
+      "users": [
+        {
+          "name": "vmessgrpc",
+          "uuid": "00000000-0000-0000-0000-000000000001"
+        }
+      ]
+    },
+    {
+      "type": "vless",
+      "tag": "vlessgrpc-in",
+      "listen": "0.0.0.0",
+      "listen_port": 20002,
+      "transport": {
+        "type": "grpc",
+        "service_name": "id-6-vless-grpc"
+      },
+      "users": [
+        {
+          "name": "vlessgrpc",
+          "uuid": "00000000-0000-0000-0000-000000000002"
+        }
+      ]
+    },
+    {
+      "type": "trojan",
+      "tag": "trojangrpc-in",
+      "listen": "0.0.0.0",
+      "listen_port": 20003,
+      "transport": {
+        "type": "grpc",
+        "service_name": "id-6-trojan-grpc"
+      },
+      "users": [
+        {
+          "name": "trojangrpc",
+          "password": "GANTI-DENGAN-PASSWORD"
+        }
+      ]
+    }
+  ],
+  "experimental": {
+    "v2ray_api": {
+      "listen": "127.0.0.1:8080",
+      "stats": {
+        "enabled": true,
+        "inbounds": [
+          "vmess-in",
+          "vmessgrpc-in",
+          "trojan-in",
+          "trojangrpc-in",
+          "vless-in",
+          "vlessgrpc-in"
+        ]
+      }
+    },
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090",
+      "secret": ""
+    }
+  }
+}

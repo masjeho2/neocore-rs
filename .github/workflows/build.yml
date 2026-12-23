@@ -1,0 +1,136 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Tes unit di host (logika onering/SNI, vmess, dsb).
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+
+  # onering-server statis (musl) untuk VPS.
+  linux:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            name: linux-amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            name: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: musl tools
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --target ${{ matrix.target }} --bin onering-server --bin sb-check
+      - name: Siapkan artefak
+        run: |
+          mkdir -p out
+          install -m 0755 target/${{ matrix.target }}/release/onering-server out/onering-server-${{ matrix.name }}
+          install -m 0755 target/${{ matrix.target }}/release/sb-check out/sb-check-${{ matrix.name }}
+          ( cd out && sha256sum onering-server-* sb-check-* > SHA256SUMS )
+      - name: Uji cepat
+        if: matrix.runner == 'ubuntu-24.04' || matrix.runner == 'ubuntu-24.04-arm'
+        run: out/onering-server-${{ matrix.name }} version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+
+  # .so Android untuk semua ABI (library JNI NeoVPN).
+  android:
+    needs: test
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64, x86]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+      - run: cargo install cargo-ndk --locked
+      - name: Build ${{ matrix.abi }}
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: cargo ndk -t ${{ matrix.abi }} --platform 26 -o out build --release --lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ matrix.abi }}
+          path: out/${{ matrix.abi }}/libonering_rs.so
+
+  # Binary desktop (untuk lab/tes koneksi di Mac & Windows).
+  desktop:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            name: macos-arm64
+          - runner: windows-2022
+            name: windows-x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --bin onering-server --bin sb-check --bin onering-test
+      - name: Kumpulkan
+        shell: bash
+        run: |
+          mkdir -p out
+          ext=""
+          [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
+          for b in onering-server sb-check onering-test; do
+            cp "target/release/$b$ext" "out/$b-${{ matrix.name }}$ext"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+
+  # Tag v* -> Release berisi semua binary + .so.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, android, desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all
+      - name: Ratakan
+        run: |
+          mkdir -p rel
+          find all -type f -exec cp -t rel {} +
+          ( cd rel && sha256sum * > SHA256SUMS )
+          ls -l rel
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: rel/*
+          generate_release_notes: true

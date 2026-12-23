@@ -159,9 +159,9 @@ where
             stream.set_user(&user);
             log_conn(&tag, &user, peer, real_ip);
             if cmd == 0x03 {
-                return udp_lane_trojan(stream).await;
+                return udp_lane_trojan(stream, &tag).await;
             }
-            let tcp = connect_target_v4(&target).await?;
+            let tcp = crate::server::outbound::dial_tcp(&tag, &target).await?;
             proto::relay_tcp(stream, tcp, Vec::new()).await.map_err(|e| e.to_string())
         }
         WsProto::Vless { users } => {
@@ -179,16 +179,16 @@ where
                 .map_err(|e| e.to_string())?;
             if cmd == 0x02 {
                 corelog!("[ws] vless UDP lane target={}", target.as_dial());
-                return udp_lane_vless(stream, Vec::new(), target, false).await;
+                return udp_lane_vless(stream, &tag, Vec::new(), target, false).await;
             }
             if cmd == 0x03 {
                 // Mux: xray membungkus UDP (port != 53/443) di dalam stream ini.
                 corelog!("[ws] vless MUX lane");
-                return mux_lane(stream, Vec::new()).await;
+                return mux_lane(stream, &tag, Vec::new()).await;
             }
             // CMD TCP bisa berarti TCP biasa ATAU XUDP (klien WS kita). Coba
             // baca datagram pertama: bila berbentuk XUDP, jalankan lane UDP.
-            return vless_tcp_or_xudp(stream, target).await;
+            return vless_tcp_or_xudp(stream, &tag, target).await;
         }
         WsProto::Vmess { users } => {
             let mut ses = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
@@ -206,14 +206,14 @@ where
             stream.write_all(&sealed).await.map_err(|e| e.to_string())?;
             let rest = ses.take_rest();
             if ses.command == crate::vmess::CMD_UDP {
-                return udp_lane_vmess(stream, ses, rest).await;
+                return udp_lane_vmess(stream, &tag, ses, rest).await;
             }
             if ses.command == 0x03 {
                 // Mux VMess (xray): target di header kosong, semua ada di frame.
                 corelog!("[ws] vmess MUX lane");
-                return mux_lane_vmess(stream, ses, rest).await;
+                return mux_lane_vmess(stream, &tag, ses, rest).await;
             }
-            let tcp = connect_target_v4(&ses.target).await?;
+            let tcp = crate::server::outbound::dial_tcp(&tag, &ses.target).await?;
             relay_vmess(stream, tcp, ses, rest).await.map_err(|e| e.to_string())
         }
     }
@@ -600,7 +600,7 @@ where
 }
 
 /// Lane UDP trojan: target dari datagram pertama.
-async fn udp_lane_trojan<S>(mut stream: S) -> Result<(), String>
+async fn udp_lane_trojan<S>(mut stream: S, tag: &str) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -624,6 +624,8 @@ where
     };
     let first = if first.is_empty() { None } else { Some(first) };
     let target = proto::Target { addr: target_addr.clone(), port: target_port };
+    // Outbound routing: block menolak, proxy belum mendukung UDP -> direct.
+    crate::server::outbound::route_udp(tag, &target)?;
     // Tujuan pertama juga lewat saringan egress (bukan hanya `connect`).
     let first_dst = resolve_egress(&target).await?;
     let sock = UdpSocket::bind("0.0.0.0:0")
@@ -724,6 +726,7 @@ where
 /// lane UDP; selain itu relay TCP biasa.
 async fn vless_tcp_or_xudp<S>(
     mut stream: S,
+    tag: &str,
     target: proto::Target,
 ) -> Result<(), String>
 where
@@ -744,12 +747,12 @@ where
             // satu frame per read: beberapa datagram bisa datang sekaligus.
             if dest == target.addr && port == target.port {
                 corelog!("[ws-vless] XUDP target={}", target.as_dial());
-                return udp_lane_vless(stream, first, target, true).await;
+                return udp_lane_vless(stream, &tag, first, target, true).await;
             }
         }
         if first.len() >= 2 {
             // bukan XUDP: langsung perlakukan sebagai TCP
-            let tcp = connect_target_v4(&target).await?;
+            let tcp = crate::server::outbound::dial_tcp(tag, &target).await?;
             return proto::relay_tcp(stream, tcp, first).await.map_err(|e| e.to_string());
         }
     }
@@ -761,6 +764,7 @@ where
 ///   - LEN2 | DATA (target dari header handshake, dipakai jalur gRPC)
 async fn udp_lane_vless<S>(
     mut stream: S,
+    tag: &str,
     first: Vec<u8>,
     target: proto::Target,
     xudp: bool,
@@ -769,6 +773,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     corelog!("[ws-vless-udp] start (target awal {})", target.as_dial());
+    // Outbound routing untuk lane UDP: block menolak.
+    crate::server::outbound::route_udp(tag, &target)?;
     let socks: std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<UdpSocket>>>> =
         std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     // Task penerima per tujuan: dulu tidak pernah dihentikan, jadi klien yang
@@ -915,6 +921,7 @@ struct MuxSession {
 /// (`req_cipher`), balasan kita di-seal dengan `resp_keys`.
 async fn mux_lane_vmess<S>(
     stream: S,
+    tag: &str,
     ses: proto::VmessSession,
     rest: Vec<u8>,
 ) -> Result<(), String>
@@ -974,7 +981,7 @@ where
         let _ = sw.shutdown().await;
     });
 
-    let r = mux_lane(plain, Vec::new()).await;
+    let r = mux_lane(plain, tag, Vec::new()).await;
     up.abort();
     down.abort();
     r
@@ -985,6 +992,7 @@ where
 /// tanpa lane ini klien asli ditolak dengan `atyp tak dikenal`.
 async fn mux_lane<S>(
     mut stream: S,
+    tag: &str,
     first: Vec<u8>,
 ) -> Result<(), String>
 where
@@ -1110,7 +1118,7 @@ where
                     }
                     // Sesi TCP di dalam mux.
                     let dest = meta.target.as_dial();
-                    match connect_target_v4(&meta.target).await {
+                    match crate::server::outbound::dial_tcp(&tag, &meta.target).await {
                         Ok(tcp) => {
                             let _ = tcp.set_nodelay(true);
                             let (tr, mut tw) = tokio::io::split(tcp);
@@ -1217,6 +1225,7 @@ where
 /// klien didekripsi dengan `req_cipher`; balasan dienkripsi `resp_keys` body.
 async fn udp_lane_vmess<S>(
     mut stream: S,
+    tag: &str,
     ses: proto::VmessSession,
     rest: Vec<u8>,
 ) -> Result<(), String>

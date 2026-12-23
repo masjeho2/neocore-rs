@@ -82,6 +82,15 @@ async fn main() {
                 std::process::exit(2);
             }
         }
+        // Outbound + routing rules (subset sing-box). Config tanpa
+        // outbounds -> direct semua (perilaku lama).
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                let router = onering_rs::server::outbound::Router::from_config(&v);
+                onering_rs::server::outbound::set_router(router);
+                eprintln!("[outbound] router dimuat dari {path}");
+            }
+        }
     } else {
         // Argumen sederhana: --vless-port, --path, --uuid, --trojan-port, --password,
         // --vmess-port.

@@ -37,6 +37,11 @@ pub async fn run_lane(
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), String> {
     let (real, bug) = crate::tls_dial::resolve(&sni);
+    let conn = crate::conns::ConnHandleRef::new(crate::conns::open(
+        &crate::socks5::target_host_string(&dest),
+        port,
+        crate::conns::Proto::Udp,
+    ));
     corelog!("[udp-grpc] lane {}:{} svc={service_name}", dest_key(&dest), port);
     let (mut tx, response) = grpc_dial::connect_grpc(
         &real,
@@ -69,6 +74,8 @@ pub async fn run_lane(
     tx.send_data(Bytes::from(grpc_dial::grpc_frame(&first)), false)
         .map_err(|e| format!("grpc send: {e}"))?;
 
+    let conn_up = conn.clone();
+    let conn_down = conn.clone();
     // Sisi baca respons berjalan di task terpisah; datagram dikirim ke relay.
     let relay2 = relay.clone();
     let ca2 = client_addr.clone();
@@ -136,6 +143,8 @@ pub async fn run_lane(
                                 Err(e) => return Err(format!("chunk resp: {e}")),
                             }
                         }
+                        let dbytes: usize = out.iter().map(|p| p.len()).sum();
+                        conn_down.add_down(dbytes as u64);
                         send_all(&relay2, &ca2, &dest2, port, out).await;
                     }
                     continue;
@@ -173,6 +182,8 @@ pub async fn run_lane(
                     Proto::VlessGrpc => crate::udp::drain_vless_pub(&mut data, &dest2, port, &mut out),
                     _ => {}
                 }
+                let dbytes: usize = out.iter().map(|(_, _, d)| d.len()).sum();
+                conn_down.add_down(dbytes as u64);
                 crate::udp::send_out_pub(&relay2, &ca2, out).await;
             }
         }
@@ -185,6 +196,7 @@ pub async fn run_lane(
         tokio::select! {
             maybe = rx.recv() => {
                 let Some(payload) = maybe else { break };
+                conn_up.add_up(payload.len() as u64);
                 let out = match (&proto, &mut up_cipher) {
                     (Proto::TrojanGrpc, _) => crate::udp::trojan_frame_pub(&dest, port, &payload),
                     (Proto::VlessGrpc, _) => crate::udp::vless_frame_pub(&payload),

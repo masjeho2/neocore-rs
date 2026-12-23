@@ -236,6 +236,11 @@ async fn run_lane(
     client_addr: Arc<tokio::sync::Mutex<Option<SocketAddr>>>,
 ) -> Result<(), String> {
     let (real, bug) = tls_dial::resolve(&cfg.sni);
+    let conn = crate::conns::ConnHandleRef::new(crate::conns::open(
+        &crate::socks5::target_host_string(&dest),
+        port,
+        crate::conns::Proto::Udp,
+    ));
     let mut ws: WsStream = match cfg.proto {
         Proto::Trojan => {
             tls_dial::connect_trojan_ws(
@@ -275,6 +280,7 @@ async fn run_lane(
         tokio::select! {
             maybe = rx.recv() => {
                 let Some(payload) = maybe else { return Ok(()) };
+                conn.add_up(payload.len() as u64);
                 let frame = match cfg.proto {
                     Proto::Trojan => trojan_frame(&dest, port, &payload),
                     Proto::Vless => vless_frame(&payload),
@@ -324,6 +330,8 @@ async fn run_lane(
                             }
                             _ => {}
                         }
+                        let dbytes: usize = out.iter().map(|(_, _, d)| d.len()).sum();
+                        conn.add_down(dbytes as u64);
                         send_out(&relay, &client_addr, out).await;
                     }
                     Ok(Some(Ok(Message::Close(_)))) => return Ok(()),
@@ -450,6 +458,11 @@ async fn run_vmess_lane(
     dest: TargetAddr,
     game_mode: bool,
 ) -> Result<(), String> {
+    let conn = crate::conns::ConnHandleRef::new(crate::conns::open(
+        &crate::socks5::target_host_string(&dest),
+        port,
+        crate::conns::Proto::Udp,
+    ));
     let mut down_cipher = resp.body_cipher();
     let mut down: Vec<u8> = Vec::with_capacity(4096);
     let mut state = 0u8; // 0 = tunggu header respons AEAD
@@ -458,6 +471,7 @@ async fn run_vmess_lane(
         tokio::select! {
             maybe = rx.recv() => {
                 let Some(payload) = maybe else { return Ok(()) };
+                conn.add_up(payload.len() as u64);
                 let frame = up.seal_chunk(&payload);
                 if ws.send(Message::Binary(frame)).await.is_err() {
                     return Err("kirim gagal".into());
@@ -500,6 +514,7 @@ async fn run_vmess_lane(
                             match down_cipher.open_chunk(&down) {
                                 Ok((p, used)) => {
                                     down.drain(..used);
+                                    conn.add_down(p.len() as u64);
                                     out.push((dest.clone(), port, p));
                                     if down.len() < 2 { break; }
                                 }
@@ -648,6 +663,13 @@ async fn run_vless_xudp_lane(
     )
     .await?;
     let (mut sink, mut stream) = ws.split();
+    let conn = crate::conns::ConnHandleRef::new(crate::conns::open(
+        &crate::socks5::target_host_string(&dest),
+        port,
+        crate::conns::Proto::Udp,
+    ));
+    let conn_down = conn.clone();
+    let conn_up = conn.clone();
 
     // Arah balik: dekode XUDP lalu kirim ke klien lewat relay socks.
     let relay2 = relay.clone();
@@ -682,6 +704,7 @@ async fn run_vless_xudp_lane(
                     match decode_xudp(&pend) {
                         Some((src, data, consumed)) => {
                             pend.drain(..consumed);
+                            conn_down.add_down(data.len() as u64);
                             if let Some(ca) = *addr2.lock().await {
                                 let _ = relay2.send_to(&build_socks_udp(&src, 0, &data), ca).await;
                             }
@@ -705,6 +728,7 @@ async fn run_vless_xudp_lane(
             _ = tokio::time::sleep_until(deadline) => { corelog!("[xudp] idle"); break },
         };
         deadline = tokio::time::Instant::now() + idle;
+        conn_up.add_up(dgram.len() as u64);
         // Tanpa log per datagram: game mengirim puluhan paket/detik dan
         // `corelog!` (format! + tulis stderr/android.log) per paket menambah
         // puluhan mikrodetik sampai milidetik — terasa sebagai ping tidak stabil.

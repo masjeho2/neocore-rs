@@ -86,6 +86,7 @@ static CORE: std::sync::Mutex<Option<(tokio::runtime::Runtime, tokio::task::Abor
 /// Jalankan core di background: bind listener, spawn accept-loop, langsung
 /// return. Error bind dikembalikan; kegagalan belakangan hanya di log.
 pub fn start(rt: tokio::runtime::Runtime, addr: String, cfg: Config) -> Result<(), String> {
+    crate::conns::clear();
     let r = rt.block_on(async {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         corelog!("[socks5] listening on {addr} insecure={} proto={}", cfg.allow_insecure, cfg.proto);
@@ -349,11 +350,19 @@ async fn handle_client(
     // --- success reply
     c.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
 
+    // Registry koneksi aktif (UI ala YACD).
+    let host_str = target_host_string(&target);
+    let conn = crate::conns::ConnHandleRef::new(
+        crate::conns::open(&host_str, target_port, crate::conns::guess_proto(target_port, false)),
+    );
+
     // --- pump: socks TCP <-> ws tungstenite
     let (mut cr, mut cw) = tokio::io::split(c);
     let (mut sink, mut stream) = ws.split();
 
     let mut vmess_cipher_up = vmess_cipher.clone();
+    let conn_up = conn.clone();
+    let conn_down = conn.clone();
     let up = tokio::spawn(async move {
         let mut buf = vec![0u8; 64 * 1024];
         let mut counter: u64 = 0;
@@ -364,6 +373,7 @@ async fn handle_client(
                     break;
                 }
                 Ok(n) => {
+                    conn_up.add_up(n as u64);
                     let payload = if let Some(ci) = &mut vmess_cipher_up {
                         let frame = ci.seal_chunk(&buf[..n]);
                         counter += 1;
@@ -452,6 +462,7 @@ async fn handle_client(
                                 match down_cipher.open_chunk(&down_pending) {
                                     Ok((p, consumed)) => {
                                         down_pending.drain(..consumed);
+                                        conn_down.add_down(p.len() as u64);
                                         if cw.write_all(&p).await.is_err() {
                                             return;
                                         }
@@ -489,8 +500,11 @@ async fn handle_client(
                             _ => break,
                         }
                     }
-                    if !b.is_empty() && cw.write_all(&b).await.is_err() {
-                        break;
+                    if !b.is_empty() {
+                        conn_down.add_down(b.len() as u64);
+                        if cw.write_all(&b).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 Message::Close(cf) => {
@@ -507,6 +521,27 @@ async fn handle_client(
     let _ = up.await;
     down.abort();
     Ok(())
+}
+
+
+/// Snapshot koneksi aktif untuk UI (ala YACD Connections).
+pub fn connections_json() -> serde_json::Value {
+    crate::conns::snapshot_for_rates();
+    crate::conns::list_json()
+}
+
+/// Reset registry koneksi (dipanggil saat shutdown core).
+pub fn clear_connections() {
+    crate::conns::clear();
+}
+
+/// Host tujuan sebagai string (untuk registry koneksi).
+pub(crate) fn target_host_string(t: &TargetAddr) -> String {
+    match t {
+        TargetAddr::IPv4(o) => format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]),
+        TargetAddr::IPv6(o) => std::net::Ipv6Addr::from(*o).to_string(),
+        TargetAddr::Domain(d) => d.clone(),
+    }
 }
 
 /// Tunnel gRPC (gun mode): header protocol (trojan/vless) atau vmess session
@@ -625,6 +660,13 @@ async fn handle_grpc_client(
     // dari kita. Kirim socks reply segera supaya socks client mulai mengirim.
     corelog!("[grpc] kirim socks reply (tanpa tunggu headers)");
     c.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+    let conn = crate::conns::ConnHandleRef::new(crate::conns::open(
+        &target_host_string(&target),
+        target_port,
+        crate::conns::guess_proto(target_port, false),
+    ));
+    let conn_up = conn.clone();
+    let conn_down = conn.clone();
     let (mut cr2, mut cw2) = tokio::io::split(c);
 
     // --- pump up: socks -> grpc messages
@@ -643,6 +685,7 @@ async fn handle_grpc_client(
                     break;
                 }
                 Ok(n) => {
+                    conn_up.add_up(n as u64);
                     // vmess: seal chunk dulu, lalu bungkus jadi hunk
                     let out = if let Some(ci) = &mut vmess_up {
                         ci.seal_chunk(&buf[..n])
@@ -755,8 +798,11 @@ async fn handle_grpc_client(
                             match down_cipher.open_chunk(&vbuf) {
                                 Ok((p, consumed)) => {
                                     vbuf.drain(..consumed);
-                                    if !p.is_empty() && cw2.write_all(&p).await.is_err() {
-                                        return Ok(());
+                                    if !p.is_empty() {
+                                        conn_down.add_down(p.len() as u64);
+                                        if cw2.write_all(&p).await.is_err() {
+                                            return Ok(());
+                                        }
                                     }
                                     if vbuf.len() < 2 { break; }
                                 }
@@ -788,11 +834,17 @@ async fn handle_grpc_client(
                                 _ => break,
                             }
                         }
-                        if !p.is_empty() && cw2.write_all(&p).await.is_err() {
+                        if !p.is_empty() {
+                            conn_down.add_down(p.len() as u64);
+                            if cw2.write_all(&p).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                    } else if !payload.is_empty() {
+                        conn_down.add_down(payload.len() as u64);
+                        if cw2.write_all(&payload).await.is_err() {
                             return Ok(());
                         }
-                    } else if !payload.is_empty() && cw2.write_all(&payload).await.is_err() {
-                        return Ok(());
                     }
                 }
             }

@@ -1,2 +1,5 @@
 /target
 /dist
+
+# Catatan kerja lokal (berisi insiden CI & detail mesin) — jangan di-push
+PROGRESS.md

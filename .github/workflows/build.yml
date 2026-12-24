@@ -88,25 +88,7 @@ jobs:
           name: android-${{ matrix.abi }}
           path: out/${{ matrix.abi }}/libonering_rs.so
 
-  # Binary desktop Windows (lab/tes koneksi dari PC).
-  desktop:
-    needs: test
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release --bin onering-server --bin sb-check --bin onering-test
-      - name: Kumpulkan
-        shell: bash
-        run: |
-          mkdir -p out
-          for b in onering-server sb-check onering-test; do
-            cp "target/release/$b.exe" "out/$b-windows-x64.exe"
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-x64
-          path: out/*
+ 
 
   # Tag v* -> Release berisi semua binary + .so.
   release:
@@ -129,8 +111,7 @@ jobs:
           # Linux: onering-server-linux-{amd64,arm64} + sb-check-*
           cp all/linux-amd64/onering-server-linux-amd64 all/linux-arm64/onering-server-linux-arm64 rel/
           cp all/linux-amd64/sb-check-linux-amd64 all/linux-arm64/sb-check-linux-arm64 rel/
-          # Windows
-          cp all/windows-x64/*.exe rel/
+          
           # Android: .so wajib membawa nama ABI, kalau tidak saling timpa.
           for abi in arm64-v8a armeabi-v7a x86_64 x86; do
             cp "all/android-$abi/libonering_rs.so" "rel/libonering_rs-$abi.so"

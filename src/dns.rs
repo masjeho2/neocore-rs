@@ -48,12 +48,14 @@ fn cache_get(host: &str) -> Option<Vec<SocketAddr>> {
 
 /// Entri kadaluwarsa pun dipakai sebagai fallback saat DNS gagal (jaringan
 /// sedang lossy) supaya koneksi baru tidak ikut gagal hanya karena resolver
-/// timeout. Hanya untuk host yang tidak di-pin.
+/// timeout. Termasuk entri pinned (host server VPN): kalau pin sudah lewat
+/// TTL dan DNS sistem tidak bisa menjawab (mis. query masuk TUN), IP lama
+/// tetap dipakai agar tunnel tidak macet menunggu DNS.
 fn cache_get_stale(host: &str) -> Option<Vec<SocketAddr>> {
     let g = CACHE.lock().ok()?;
     g.iter()
         .rev()
-        .find(|(h, e)| h == host && !e.pinned)
+        .find(|(h, _e)| h == host)
         .map(|(_, e)| e.addrs.clone())
 }
 
@@ -63,7 +65,12 @@ fn cache_put(host: &str, addrs: Vec<SocketAddr>, pinned: bool, ttl: Duration) {
     }
     if let Ok(mut g) = CACHE.lock() {
         let now = Instant::now();
-        g.retain(|(h, e)| h != host && e.expires > now);
+        // Entri pinned yang sudah kedaluwarsa tetap disimpan (dipakai sebagai
+        // fallback terakhir di cache_get_stale) sampai diganti pin baru atau
+        // terbuang karena batas MAX_ENTRIES.
+        let was_pinned = g.iter().any(|(h, e)| h == host && e.pinned);
+        g.retain(|(h, e)| h != host && (e.expires > now || e.pinned));
+        let pinned = pinned || was_pinned;
         if g.len() >= MAX_ENTRIES {
             // Buang entri tidak di-pin paling tua; kalau semua pinned, buang pertama.
             if let Some(pos) = g.iter().position(|(_, e)| !e.pinned) {
@@ -173,6 +180,24 @@ pub fn pin_target(target: &str, ttl: Duration) -> Vec<std::net::Ipv4Addr> {
         );
     }
     v4
+}
+
+/// Pin langsung daftar IP yang sudah diketahui (tanpa query DNS ulang) ke
+/// cache core untuk `target` ("host:port"). Dipakai neo-ui saat connect dan
+/// oleh watchdog untuk me-refresh pin sebelum TTL habis, sehingga host server
+/// VPN tidak pernah jatuh ke resolver sistem saat TUN aktif.
+pub fn pin_addrs(target: &str, ips: &[std::net::Ipv4Addr], ttl: Duration) {
+    if ips.is_empty() {
+        return;
+    }
+    let Ok((host, port)) = split_host_port(target) else {
+        return;
+    };
+    let addrs: Vec<SocketAddr> = ips
+        .iter()
+        .map(|ip| SocketAddr::new(std::net::IpAddr::V4(*ip), port))
+        .collect();
+    cache_put(&format!("{}:{}", host.to_lowercase(), port), addrs, true, ttl);
 }
 
 fn split_host_port(target: &str) -> Result<(String, u16), String> {
@@ -291,5 +316,38 @@ mod tests {
         assert!(cache_get("127.0.0.1:443").is_some());
         clear_dns_cache();
         assert!(cache_get("127.0.0.1:443").is_some(), "pinned tidak boleh ikut dihapus");
+    }
+
+    #[test]
+    fn expired_pin_still_used_as_stale_fallback() {
+        clear_dns_cache();
+        // Pin dengan TTL 0 langsung kedaluwarsa (tidak bisa lewat cache_get),
+        // tetapi tetap tersedia sebagai fallback terakhir.
+        let ip = std::net::Ipv4Addr::new(203, 0, 113, 10);
+        pin_addrs("vpn.example.invalid:443", &[ip], Duration::from_secs(0));
+        assert!(cache_get("vpn.example.invalid:443").is_none());
+        let stale = cache_get_stale("vpn.example.invalid:443").expect("stale pinned entry");
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].ip(), std::net::IpAddr::V4(ip));
+        assert_eq!(stale[0].port(), 443);
+        clear_dns_cache();
+    }
+
+    #[test]
+    fn pin_addrs_marks_entry_pinned() {
+        clear_dns_cache();
+        let ips = [
+            std::net::Ipv4Addr::new(203, 0, 113, 20),
+            std::net::Ipv4Addr::new(203, 0, 113, 21),
+        ];
+        pin_addrs("vpn2.example.invalid:443", &ips, Duration::from_secs(3600));
+        let addrs = cache_get("vpn2.example.invalid:443").expect("pinned addrs");
+        assert_eq!(addrs.len(), 2);
+        // Refresh pin (mis. dari watchdog) tidak boleh menghapus status pinned.
+        pin_addrs("vpn2.example.invalid:443", &ips[..1], Duration::from_secs(3600));
+        clear_dns_cache();
+        let after = cache_get("vpn2.example.invalid:443").expect("pinned tetap ada");
+        assert_eq!(after.len(), 1);
+        clear_dns_cache();
     }
 }
